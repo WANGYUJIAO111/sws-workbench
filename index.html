@@ -1089,9 +1089,9 @@ body[data-theme="prince"] .auth-card{background:#fffdf8;border-color:#e6d2b8}
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"/></svg>
     </button>
     <div class="pill">
-      <span id="pillLeft">距 <b>310</b> 天考试</span>
+      <span id="pillLeft">计算中…</span>
       <span class="sep"></span>
-      <input type="date" id="examDateInput" aria-label="考试日期">
+      <input type="date" id="examDateInput" aria-label="考试日期" title="修改考试日期，倒计时自动重算">
     </div>
   </div>
 </header>
@@ -6032,7 +6032,6 @@ window.LIB_QUESTIONS = {
   ];
 
   /* 税务师单考试离线版：工作台只配置税务师一个考试 */
-  var EXAM_DEFAULT_STAGES = STAGE_DEF.slice();
   /* 章节格式：[章名, 参考题量, 是否重点(1/0)]；离线版只保留税务师，旧静态资料仅作兜底 */
   var EXAMS = [
     {
@@ -6095,7 +6094,10 @@ window.LIB_QUESTIONS = {
           task: "全真模考 8 套，错题清零，五科均稳定在 84 分以上" }
       ]
     }
-  ];;
+  ];
+
+  /* 阶段默认配置取税务师自己的四阶段（STAGE_DEF 是旧版中级会计遗留，日期与考试不匹配） */
+  var EXAM_DEFAULT_STAGES = EXAMS[0].stages.slice();
 
   /* 当前考试上下文：applyExam() 负责切换，下面三个变量名沿用旧代码 */
   var CUR = EXAMS[0];
@@ -6847,14 +6849,27 @@ window.LIB_QUESTIONS = {
     var d = new Date();
     return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
   }
+  function isValidDateStr(s) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]);
+    if (mo < 1 || mo > 12 || da < 1 || da > 31) return false;
+    var d = new Date(Date.UTC(y, mo - 1, da));
+    return d.getUTCFullYear() === y && d.getUTCMonth() === mo - 1 && d.getUTCDate() === da;
+  }
   function parseDate(s) {
     var p = String(s || "").split("-");
     if (p.length !== 3) return new Date(NaN);
     return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
   }
+  /* 用 UTC 零点计算自然日差，避免夏令时 / 时区导致倒计时偏差 1 天 */
   function daysBetween(a, b) {
-    var ms = parseDate(b).getTime() - parseDate(a).getTime();
-    return Math.round(ms / 86400000);
+    var pa = String(a || "").split("-"), pb = String(b || "").split("-");
+    if (pa.length !== 3 || pb.length !== 3) return NaN;
+    var x = Date.UTC(Number(pa[0]), Number(pa[1]) - 1, Number(pa[2]));
+    var y = Date.UTC(Number(pb[0]), Number(pb[1]) - 1, Number(pb[2]));
+    if (isNaN(x) || isNaN(y)) return NaN;
+    return Math.round((y - x) / 86400000);
   }
   function cnDate(s) {
     var p = String(s || "").split("-");
@@ -7025,6 +7040,16 @@ window.LIB_QUESTIONS = {
   applyTheme();
   save(); /* 把 migrate() 归一后的题型等字段落盘，避免下次仍读到旧值 */
 
+  /* 一次性自愈：date input 的 min=今天 会把过期的旧考期夹成「今天」并误写入本地，
+     导致倒计时错误地显示「今日开考」。非 11 月考试季且考期恰为今天时恢复默认预估考期。 */
+  if (!state.examDateGuard && state.examDates && state.examDates[state.exam] === todayStr() &&
+      new Date().getMonth() + 1 !== 11) {
+    state.examDates[state.exam] = CUR.date;
+    state.examDateGuard = 1;
+    save();
+    setTimeout(function () { toast("考试日期已修正为预估考期 " + CUR.date + "，可在右上角调整"); }, 600);
+  }
+
   /* 选科闯关：当前正在勾选但未保存的选择（按考试隔离） */
   var PICK_DRAFT = null, PICK_EXAM = "";
 
@@ -7117,12 +7142,14 @@ window.LIB_QUESTIONS = {
   /* ============ 派生计算 ============ */
   function examDate() {
     if (!state.examDates) state.examDates = {};
-    if (!state.examDates[state.exam]) state.examDates[state.exam] = CUR.date;
+    if (!isValidDateStr(state.examDates[state.exam])) state.examDates[state.exam] = CUR.date;
     return state.examDates[state.exam];
   }
   function setExamDate(v) {
+    if (!isValidDateStr(v)) return false;
     if (!state.examDates) state.examDates = {};
     state.examDates[state.exam] = v;
+    return true;
   }
   function examName() {
     if (!state.examNames || typeof state.examNames !== "object") state.examNames = {};
@@ -7348,13 +7375,27 @@ window.LIB_QUESTIONS = {
     if (b) b.textContent = item[1];
   }
 
+  var SYNCING_EXAM_DATE = false;
   function renderTop() {
     renderMotd();
-    var d = daysLeft();
+    var d = daysLeft(), ed = examDate();
     var left = document.getElementById("pillLeft");
-    if (left) left.innerHTML = sanitizeHtml(d >= 0 ? "距 <b>" + escapeHtml(d) + "<\x2Fb> 天考试" : "考试已结束");
+    if (left) {
+      var txt;
+      if (isNaN(d)) txt = "考试日期未设置";
+      else if (d > 0) txt = "距 <b>" + d + "<\x2Fb> 天考试";
+      else if (d === 0) txt = "<b>今天开考</b> · 加油";
+      else txt = "考试已结束 <b>" + (-d) + "<\x2Fb> 天";
+      left.innerHTML = sanitizeHtml(txt);
+      left.title = "当前考期：" + ed + "（" + weekCn(ed) + "）· 2027 年官方日期以中税协公告为准，可点右侧日期修改";
+    }
     var inp = document.getElementById("examDateInput");
-    if (inp) inp.value = examDate();
+    if (inp) {
+      /* 程序同步值时不触发 change 保存，避免浏览器自动夹取/补值回写 state */
+      SYNCING_EXAM_DATE = true;
+      inp.value = ed;
+      SYNCING_EXAM_DATE = false;
+    }
     renderExamSwitch();
   }
 
@@ -7470,11 +7511,21 @@ window.LIB_QUESTIONS = {
         '<div class="bar thin" style="margin-top:6px"><i style="width:' + o.s.avg + '%"><\x2Fi><\x2Fdiv><\x2Fdiv>';
     }).join("");
 
+    var heroKicker = isNaN(d) ? "考试日期待设置" :
+      (d > 0 ? "距离" + examName() + "还有" : (d === 0 ? "今天就是" + examName() : examName() + "已结束"));
+    var heroNum = isNaN(d) ? "--" : (d > 0 ? d : Math.abs(d));
+    var heroUnit = d === 0 ? " 今日开考" : "天";
+    var expiredTip = (!isNaN(d) && d < 0)
+      ? '<div class="hero-foot" style="margin-top:6px">当前考期已过，可在右上角修改日期，或 ' +
+        '<button type="button" data-exam-date-reset="1" style="background:none;border:0;padding:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit">恢复默认考期 ' + CUR.date + '<\x2Fbutton></div>'
+      : '';
+
     return '' +
       '<section class="hero">' +
-      '<div class="hero-kicker">距离' + escapeHtml(examName()) + '还有<\x2Fdiv>' +
-      '<div class="hero-num">' + (d >= 0 ? d : 0) + '<span>天<\x2Fspan><\x2Fdiv>' +
+      '<div class="hero-kicker">' + escapeHtml(heroKicker) + '<\x2Fdiv>' +
+      '<div class="hero-num">' + escapeHtml(heroNum) + '<span>' + heroUnit + '<\x2Fspan><\x2Fdiv>' +
       '<div class="hero-foot">' + escapeHtml(examName()) + " · " + escapeHtml(examDate()) + " " + escapeHtml(weekCn(examDate())) + "<\x2Fdiv>" +
+      expiredTip +
       '<div class="hero-bar">' +
       "<div><b>" + minutesText(total) + "<\x2Fb>累计学习<\x2Fdiv>" +
       "<div><b>" + state.mistakes.length + "<\x2Fb>错题待消化<\x2Fdiv>" +
@@ -9536,11 +9587,16 @@ window.LIB_QUESTIONS = {
   /* ============ 事件 ============ */
   document.addEventListener("click", function (ev) {
     var t = ev.target;
-    var node = t.closest ? t.closest("[data-view],[data-stage],[data-chapter],[data-sec],[data-node],[data-preset],[data-focus],[data-del-checkin],[data-p-subject],[data-p-type],[data-p-diff],[data-p-chapter],[data-p-chapmore],[data-p-chapsub],[data-p-chapstart],[data-p-mode],[data-p-opt],[data-p-submit],[data-p-next],[data-review],[data-del-mistake],[data-del-exam],[data-diag],[data-diag-week],[data-ask],[data-cfg-save],[data-export],[data-export-csv],[data-import-pick],[data-import-act],[data-reset],[data-reset-exit],[data-p-upload],[data-p-manual],[data-p-template],[data-p-book],[data-p-book-filter],[data-book-pick],[data-book-template],[data-book-only],[data-book-del],[data-exam-fold],[data-pick],[data-pick-all],[data-pick-none],[data-pick-undo],[data-pick-save],[data-theme-set],[data-theme-toggle],[data-mm-sub],[data-mm-svg],[data-mm-cdone],[data-mm-add],[data-mm-cancel],[data-mm-cedit],[data-mm-cdel]") : null;
+    var node = t.closest ? t.closest("[data-view],[data-stage],[data-chapter],[data-sec],[data-node],[data-preset],[data-focus],[data-del-checkin],[data-p-subject],[data-p-type],[data-p-diff],[data-p-chapter],[data-p-chapmore],[data-p-chapsub],[data-p-chapstart],[data-p-mode],[data-p-opt],[data-p-submit],[data-p-next],[data-review],[data-del-mistake],[data-del-exam],[data-diag],[data-diag-week],[data-ask],[data-cfg-save],[data-export],[data-export-csv],[data-import-pick],[data-import-act],[data-reset],[data-reset-exit],[data-p-upload],[data-p-manual],[data-p-template],[data-p-book],[data-p-book-filter],[data-book-pick],[data-book-template],[data-book-only],[data-book-del],[data-exam-fold],[data-pick],[data-pick-all],[data-pick-none],[data-pick-undo],[data-pick-save],[data-theme-set],[data-theme-toggle],[data-mm-sub],[data-mm-svg],[data-mm-cdone],[data-mm-add],[data-mm-cancel],[data-mm-cedit],[data-mm-cdel],[data-exam-date-reset]") : null;
     if (!node) return;
 
     if (node.hasAttribute("data-view")) { state.view = node.getAttribute("data-view"); save(); render(); window.scrollTo({ top: 0, behavior: "smooth" }); return; }
     if (node.hasAttribute("data-stage")) { state.stage = node.getAttribute("data-stage"); save(); render(); return; }
+
+    /* ---------- 考期已过时恢复默认考期 ---------- */
+    if (node.hasAttribute("data-exam-date-reset")) {
+      setExamDate(CUR.date); save(); render(); toast("已恢复默认考期 " + CUR.date + "（可在右上角修改）"); return;
+    }
 
     /* ---------- 顶栏折叠 / 页面风格 ---------- */
     if (node.hasAttribute("data-exam-fold")) {
@@ -9905,7 +9961,10 @@ window.LIB_QUESTIONS = {
       var gl = document.getElementById("cfgGoal");
       if (ow) state.owner = ow.value.trim() || "备考人";
       if (en) setExamName(en.value.trim());
-      if (ed && ed.value) setExamDate(ed.value);
+      if (ed && ed.value) {
+        if (setExamDate(ed.value)) state.examDateGuard = 1;
+        else toast("考试日期格式无效，请重新选择");
+      }
       if (gl) state.goalMinutes = Math.max(30, Math.min(720, Number(gl.value) || 240));
       save(); render(); toast("设置已保存"); return;
     }
@@ -10067,7 +10126,9 @@ window.LIB_QUESTIONS = {
       return;
     }
     if (t.id === "examDateInput") {
-      if (t.value) { setExamDate(t.value); save(); render(); toast("考试日期已更新"); }
+      if (SYNCING_EXAM_DATE) return;
+      if (!isValidDateStr(t.value)) { t.value = examDate(); toast("请输入有效的考试日期"); return; }
+      if (t.value !== examDate()) { setExamDate(t.value); state.examDateGuard = 1; save(); render(); toast("考试日期已更新，倒计时已同步"); }
       return;
     }
     if (t.id === "focusSubject") { focusCfg.subject = t.value; focusCfg.chapter = ""; render(); return; }
@@ -10950,6 +11011,18 @@ window.LIB_QUESTIONS = {
     ev.preventDefault();
     memberAction(b);
   });
+
+  /* 倒计时跨自然日自动刷新：页面长时间开着也不会停留在昨天的天数 */
+  var LAST_COUNT_DAY = todayStr();
+  setInterval(function () {
+    var now = todayStr();
+    if (now !== LAST_COUNT_DAY) {
+      LAST_COUNT_DAY = now;
+      renderTop();
+      renderStats();
+      if (state.view === "overview") render();
+    }
+  }, 30000);
 
   /* ============ 启动 ============ */
   bootAuth();
